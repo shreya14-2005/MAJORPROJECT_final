@@ -32,8 +32,11 @@ EXPECTED_SELECTIONS = {
     "blight_to_gray_leaf_spot": 13,
     "gray_leaf_spot_to_blight": 7,
 }
-SELECTION_CSV = PROJECT_ROOT / "outputs" / "gradcam" / "gradcam_report.csv"
-OUTPUT_DIRECTORY = PROJECT_ROOT / "outputs" / "gradcam_plus_plus"
+DISEASE_RESULTS_DIRECTORY = (
+    PROJECT_ROOT / "explainability" / "disease_gradcam" / "results"
+)
+SELECTION_CSV = DISEASE_RESULTS_DIRECTORY / "gradcam_report.csv"
+OUTPUT_DIRECTORY = DISEASE_RESULTS_DIRECTORY / "gradcam_plus_plus"
 REPORT_PATH = PROJECT_ROOT / "evaluation" / "gradcam_comparison_report.txt"
 RESULTS_CSV_NAME = "gradcam_plus_plus_report.csv"
 HEATMAP_ALPHA = 0.45
@@ -147,9 +150,7 @@ def load_selected_images(selection_csv, test_directory):
                     f"Selected Grad-CAM test image is missing: {image_path}"
                 )
             previous_gradcam_image = (
-                PROJECT_ROOT
-                / "outputs"
-                / "gradcam"
+                DISEASE_RESULTS_DIRECTORY
                 / Path(row["Grad-CAM output filename"].strip())
             )
             if not previous_gradcam_image.is_file():
@@ -471,7 +472,9 @@ def generate_outputs(tf, gradcam_model, selected_rows, staging_directory):
                 ).as_posix(),
                 "Grad-CAM++ output filename": (
                     (
-                        Path("outputs")
+                        Path("explainability")
+                        / "disease_gradcam"
+                        / "results"
                         / OUTPUT_DIRECTORY.name
                         / group_name
                         / gradcam_plus_plus_name
@@ -482,7 +485,9 @@ def generate_outputs(tf, gradcam_model, selected_rows, staging_directory):
                 ),
                 "Comparison output filename": (
                     (
-                        Path("outputs")
+                        Path("explainability")
+                        / "disease_gradcam"
+                        / "results"
                         / OUTPUT_DIRECTORY.name
                         / "comparison"
                         / comparison_name
@@ -572,7 +577,8 @@ def write_comparison_report(
         "Grad-CAM training-matched preprocessing and embedded MobileNetV2 rescaling.",
         f"Target final convolution: {conv_layer_name}; activation map: "
         f"{activation_layer_name}.",
-        f"Image selection source: outputs/gradcam/{SELECTION_CSV.name}",
+        "Image selection source: "
+        f"explainability/disease_gradcam/results/{SELECTION_CSV.name}",
         "",
         "Image and heatmap counts",
         "------------------------",
@@ -646,11 +652,17 @@ def write_comparison_report(
             "",
             "Output folders",
             "---------------",
-            "outputs/gradcam_plus_plus/correct_predictions/",
-            "outputs/gradcam_plus_plus/blight_to_gray_leaf_spot/",
-            "outputs/gradcam_plus_plus/gray_leaf_spot_to_blight/",
-            "outputs/gradcam_plus_plus/comparison/",
-            f"Per-image report: outputs/gradcam_plus_plus/{RESULTS_CSV_NAME}",
+            "explainability/disease_gradcam/results/gradcam_plus_plus/"
+            "correct_predictions/",
+            "explainability/disease_gradcam/results/gradcam_plus_plus/"
+            "blight_to_gray_leaf_spot/",
+            "explainability/disease_gradcam/results/gradcam_plus_plus/"
+            "gray_leaf_spot_to_blight/",
+            "explainability/disease_gradcam/results/gradcam_plus_plus/"
+            "comparison/",
+            "Per-image report: "
+            "explainability/disease_gradcam/results/gradcam_plus_plus/"
+            f"{RESULTS_CSV_NAME}",
         ]
     )
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -755,7 +767,10 @@ def main():
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Replace existing outputs/gradcam_plus_plus and comparison report.",
+        help=(
+            "Replace existing explainability/disease_gradcam/results/"
+            "gradcam_plus_plus and comparison report."
+        ),
     )
     arguments = parser.parse_args()
     try:

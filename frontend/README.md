@@ -1,5 +1,17 @@
 # React + TypeScript + Vite
 
+## PlantHealthAI API
+
+The frontend submits multipart `FormData` with the image field named `file` to
+`POST /api/v1/disease/predict` or `POST /api/v1/nutrients/predict`. During local
+development, the Vite `/api` proxy forwards requests to
+`http://127.0.0.1:8000` as configured in `vite.config.ts`. For deployments
+without that proxy, set `VITE_API_BASE_URL` to the backend origin; the API
+routes are appended by the frontend service.
+
+Do not set the multipart `Content-Type` header manually: the browser adds the
+required boundary when sending `FormData`.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

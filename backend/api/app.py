@@ -1,4 +1,6 @@
 ﻿from contextlib import asynccontextmanager, contextmanager
+import base64
+from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -6,15 +8,33 @@ import logging
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+import numpy as np
+from PIL import Image
 
 from testing.disease_inference import (
+    build_explanation_context,
     load_model_bundle,
     load_config,
+    make_overlay,
     predict_image,
+    read_rgb_input,
 )
 from predictions.nutrient_detection.predict_nutrient import (
     load_model_and_classes,
+    preprocess_image,
     predict_nutrient_deficiency,
+)
+from explainability.gradcam import generate_gradcam
+from explainability.gradcam_plus_plus import gradcam_plus_plus_heatmap
+from explainability.nutrient_gradcam.gradcam_nutrient import (
+    build_gradcam_model as build_nutrient_gradcam_model,
+    compute_gradcam as compute_nutrient_gradcam,
+)
+from severity_estimation.severity_calculator import DEFAULT_CATEGORIES
+from severity_estimation.severity_pipeline import (
+    RESULTS_DIRECTORY as SEVERITY_RESULTS_DIRECTORY,
+    run_nutrient_severity_pipeline,
+    run_severity_pipeline,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -27,6 +47,276 @@ ALLOWED_EXTENSIONS = {
 
 disease_lock = Lock()
 nutrient_lock = Lock()
+SEVERITY_THRESHOLD = 0.4
+
+
+def image_data_url(image):
+    """Encode an image or RGB array as a browser-safe PNG data URL."""
+    if isinstance(image, Image.Image):
+        pil_image = image.convert("RGB")
+    else:
+        pixels = np.asarray(image)
+        if pixels.ndim != 3 or pixels.shape[2] != 3 or pixels.size == 0:
+            raise ValueError("Explanation image must be a non-empty RGB image.")
+        pil_image = Image.fromarray(np.asarray(pixels, dtype=np.uint8), mode="RGB")
+
+    encoded = BytesIO()
+    pil_image.save(encoded, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
+
+
+def build_explanation_images(original_rgb, heatmap):
+    """Return a colored heatmap and overlay at the uploaded image dimensions."""
+    resized, colored_heatmap, overlay = make_overlay(original_rgb, heatmap)
+    if resized.shape != (original_rgb.height, original_rgb.width):
+        raise ValueError("Explanation heatmap dimensions do not match the source image.")
+    return {
+        "heatmap": image_data_url(colored_heatmap),
+        "overlay": image_data_url(overlay),
+    }
+
+
+def add_disease_explanations(result, image_path, context):
+    """Attach independent, best-effort disease explanations without failing prediction."""
+    explanations = {}
+    errors = {}
+    try:
+        original_rgb, image_pixels = read_rgb_input(image_path)
+        result["original_image"] = image_data_url(original_rgb)
+    except Exception as error:
+        logger.exception("Could not encode the disease source image.")
+        result["original_image"] = None
+        result["explanations"] = explanations
+        errors["original"] = str(error)
+        result["explanation_errors"] = errors
+        return result
+
+    if context is None:
+        errors["gradcam"] = "Disease explanation model is unavailable."
+        errors["gradcam_plus_plus"] = "Disease explanation model is unavailable."
+    else:
+        try:
+            predicted_index = context["class_names"].index(result["predicted_class"])
+            heatmap, class_index, _ = generate_gradcam(
+                context["tensorflow"],
+                context["gradcam_model"],
+                image_pixels,
+            )
+            if class_index != predicted_index:
+                raise ValueError("Grad-CAM targeted a different class than the prediction.")
+            explanations["gradcam"] = build_explanation_images(original_rgb, heatmap)
+        except Exception as error:
+            logger.exception("Disease Grad-CAM generation failed.")
+            errors["gradcam"] = str(error)
+
+        try:
+            heatmap, class_index, _ = context["gradcam_plus_plus"](
+                context["tensorflow"],
+                context["gradcam_model"],
+                image_pixels,
+            )
+            if class_index != context["class_names"].index(result["predicted_class"]):
+                raise ValueError("Grad-CAM++ targeted a different class than the prediction.")
+            explanations["gradcam_plus_plus"] = build_explanation_images(
+                original_rgb,
+                heatmap,
+            )
+        except Exception as error:
+            logger.exception("Disease Grad-CAM++ generation failed.")
+            errors["gradcam_plus_plus"] = str(error)
+
+    result["explanations"] = explanations
+    result["explanation_errors"] = errors
+    return result
+
+
+def add_nutrient_explanations(result, image_path, context):
+    """Attach independent, best-effort nutrient explanations without failing prediction."""
+    explanations = {}
+    errors = {}
+    try:
+        with Image.open(image_path) as source:
+            original_rgb = source.convert("RGB")
+        image_pixels = preprocess_image(image_path)[0]
+        result["original_image"] = image_data_url(original_rgb)
+    except Exception as error:
+        logger.exception("Could not prepare the nutrient source image for explanations.")
+        result["original_image"] = None
+        result["explanations"] = explanations
+        result["explanation_errors"] = {"original": str(error)}
+        return result
+
+    if context is None:
+        errors["gradcam"] = "Nutrient explanation model is unavailable."
+        errors["gradcam_plus_plus"] = "Nutrient explanation model is unavailable."
+    else:
+        try:
+            class_index = context["class_names"].index(result["predicted_class"])
+            heatmap, probabilities = compute_nutrient_gradcam(
+                context["gradcam_model"],
+                image_pixels,
+                class_index,
+            )
+            if int(np.argmax(probabilities)) != class_index:
+                raise ValueError("Grad-CAM targeted a different class than the prediction.")
+            explanations["gradcam"] = build_explanation_images(original_rgb, heatmap)
+        except Exception as error:
+            logger.exception("Nutrient Grad-CAM generation failed.")
+            errors["gradcam"] = str(error)
+
+        try:
+            class_index = context["class_names"].index(result["predicted_class"])
+            heatmap, explained_index, _ = gradcam_plus_plus_heatmap(
+                context["tensorflow"],
+                context["gradcam_model"],
+                image_pixels,
+            )
+            if explained_index != class_index:
+                raise ValueError("Grad-CAM++ targeted a different class than the prediction.")
+            explanations["gradcam_plus_plus"] = build_explanation_images(
+                original_rgb,
+                heatmap,
+            )
+        except Exception as error:
+            logger.exception("Nutrient Grad-CAM++ generation failed.")
+            errors["gradcam_plus_plus"] = str(error)
+
+    result["explanations"] = explanations
+    result["explanation_errors"] = errors
+    return result
+
+
+def failed_severity_analysis(explanation):
+    """Return a stable failure schema without changing the prediction result."""
+    return {
+        "status": "failed",
+        "activation_area_percentage": None,
+        "experimental_activation_category": None,
+        "threshold": SEVERITY_THRESHOLD,
+        "leaf_mask": None,
+        "gradcam_heatmap": None,
+        "binary_activation_mask": None,
+        "overlay": None,
+        "explanation": explanation,
+    }
+
+
+def _severity_artifact_data_url(artifact_path):
+    path = Path(artifact_path).resolve(strict=True)
+    results_root = SEVERITY_RESULTS_DIRECTORY.resolve()
+    try:
+        path.relative_to(results_root)
+    except ValueError as error:
+        raise ValueError("Severity artifact is outside the configured results folder.") from error
+    if path.suffix.casefold() != ".png" or not path.is_file():
+        raise ValueError("Severity artifact is not a readable PNG image.")
+    with Image.open(path) as image:
+        image.load()
+        return image_data_url(image)
+
+
+def add_severity_analysis(result, image_path, module):
+    """Attach severity artifacts as data URLs while keeping prediction failures isolated."""
+    try:
+        if module == "disease":
+            report = run_severity_pipeline(
+                image_path,
+                threshold=SEVERITY_THRESHOLD,
+                output_root=SEVERITY_RESULTS_DIRECTORY,
+                categories=DEFAULT_CATEGORIES,
+                model_bundle=app.state.disease_bundle,
+                explanation_context=getattr(
+                    app.state,
+                    "disease_explanation_context",
+                    None,
+                ),
+                prediction_result=result,
+            )
+        elif module == "nutrient":
+            report = run_nutrient_severity_pipeline(
+                image_path,
+                threshold=SEVERITY_THRESHOLD,
+                output_root=SEVERITY_RESULTS_DIRECTORY,
+                categories=DEFAULT_CATEGORIES,
+                model=app.state.nutrient_model,
+                class_names=app.state.nutrient_classes,
+                explanation_context=getattr(
+                    app.state,
+                    "nutrient_explanation_context",
+                    None,
+                ),
+                prediction_result=result,
+            )
+        else:
+            raise ValueError("Unsupported severity-analysis module.")
+    except Exception as error:
+        logger.exception("%s severity analysis failed.", module.capitalize())
+        result["severity_analysis"] = failed_severity_analysis(
+            "Severity analysis failed "
+            f"({type(error).__name__}); the classification result is unaffected "
+            "and no activation-area estimate is reported."
+        )
+        return result
+
+    if report.get("processing_status") != "success":
+        if report.get("processing_status") == "failed_segmentation":
+            explanation = (
+                "Leaf segmentation failed; no Grad-CAM Activation Area (%) "
+                "was calculated. The classification result is still available."
+            )
+        else:
+            explanation = (
+                "Severity analysis did not complete successfully; no "
+                "activation-area estimate is reported. The classification "
+                "result is still available."
+            )
+        result["severity_analysis"] = failed_severity_analysis(explanation)
+        return result
+
+    try:
+        paths = report["output_files"]
+        artifacts = {
+            "leaf_mask": _severity_artifact_data_url(paths["leaf_mask"]),
+            "gradcam_heatmap": _severity_artifact_data_url(
+                paths["gradcam_heatmap"]
+            ),
+            "binary_activation_mask": _severity_artifact_data_url(
+                paths["binary_activation_mask"]
+            ),
+            "overlay": _severity_artifact_data_url(paths["final_overlay"]),
+        }
+        area = float(report["activation_area_percentage"])
+        category = report["experimental_category"]
+        threshold = float(report["threshold_used"])
+        if category is None:
+            raise ValueError("Severity report has no experimental category.")
+    except Exception as error:
+        logger.exception("%s severity artifacts could not be returned.", module.capitalize())
+        result["severity_analysis"] = failed_severity_analysis(
+            "Severity artifacts could not be generated or loaded "
+            f"({type(error).__name__}); the classification result is unaffected."
+        )
+        return result
+
+    condition_text = (
+        "disease" if module == "disease" else "nutrient-deficiency"
+    )
+    result["severity_analysis"] = {
+        "status": "success",
+        "activation_area_percentage": area,
+        "experimental_activation_category": category,
+        "threshold": threshold,
+        **artifacts,
+        "explanation": (
+            "Grad-CAM Activation Area (%) is the proportion of the estimated "
+            "leaf mask above the threshold. It represents model attention, not "
+            f"actual infected or {condition_text} tissue. The Experimental "
+            "Activation Category is not a validated biological severity "
+            "measure. A Healthy prediction does not prove zero disease or "
+            "nutrient deficiency."
+        ),
+    }
+    return result
 
 
 @contextmanager
@@ -80,6 +370,33 @@ async def lifespan(app: FastAPI):
     app.state.nutrient_model, app.state.nutrient_classes = (
         load_model_and_classes()
     )
+
+    try:
+        app.state.disease_explanation_context = build_explanation_context(
+            app.state.disease_bundle.model
+        )
+        app.state.disease_explanation_context["class_names"] = (
+            app.state.disease_bundle.class_names
+        )
+    except Exception:
+        app.state.disease_explanation_context = None
+        logger.exception("Disease explainability is unavailable.")
+
+    try:
+        import tensorflow as tf
+
+        nutrient_gradcam_model, nutrient_layer = build_nutrient_gradcam_model(
+            app.state.nutrient_model
+        )
+        app.state.nutrient_explanation_context = {
+            "tensorflow": tf,
+            "gradcam_model": nutrient_gradcam_model,
+            "gradcam_layer": nutrient_layer,
+            "class_names": app.state.nutrient_classes,
+        }
+    except Exception:
+        app.state.nutrient_explanation_context = None
+        logger.exception("Nutrient explainability is unavailable.")
 
     app.state.models_ready = True
     logger.info("Both prediction models are ready.")
@@ -148,10 +465,15 @@ def disease_prediction(file: UploadFile = File(...)):
                     explanation_context=None,
                 )
 
-            if result["status"] == "rejected":
-                raise HTTPException(status_code=400, detail=result["error"])
+                if result["status"] == "rejected":
+                    raise HTTPException(status_code=400, detail=result["error"])
 
-            return result
+                result = add_disease_explanations(
+                    result,
+                    image_path,
+                    getattr(app.state, "disease_explanation_context", None),
+                )
+                return add_severity_analysis(result, image_path, "disease")
 
         except HTTPException:
             raise
@@ -172,6 +494,12 @@ def nutrient_prediction(file: UploadFile = File(...)):
         try:
             with nutrient_lock:
                 result = predict_nutrient_deficiency(image_path)
+                result = add_nutrient_explanations(
+                    result,
+                    image_path,
+                    getattr(app.state, "nutrient_explanation_context", None),
+                )
+                result = add_severity_analysis(result, image_path, "nutrient")
 
             return result
 

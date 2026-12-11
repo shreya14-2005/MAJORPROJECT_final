@@ -40,7 +40,8 @@ without locating and inspecting the intended frontend repository/folder.
 - Training-matched preprocessing: EXIF orientation correction, RGB, 224×224
   bilinear resize, float32 raw pixels in [0,255]; the saved model applies
   MobileNetV2 rescaling (1/127.5, offset -1).
-- Existing explanation support: `explainability/gradcam.py` and
+- Existing explanation support: `explainability/disease_gradcam/gradcam_disease.py`,
+  its backward-compatible `explainability/gradcam.py` entry point, and
   `explainability/gradcam_plus_plus.py`. `build_explanation_context()` and
   `generate_explanations()` in the disease helper calculate the predicted
   class's Grad-CAM and Grad-CAM++ maps. `make_overlay()` produces a resized
@@ -210,7 +211,8 @@ no frontend was found in this workspace.
 | File | Integration role |
 |---|---|
 | `testing/disease_inference.py` | Disease model bundle, input validation/preprocessing, prediction, optional explanations, overlays. Its `testing` name reflects current structure; consider a dedicated inference package only if an approved refactor is needed. |
-| `explainability/gradcam.py` | Disease Grad-CAM model and heatmap functions. |
+| `explainability/disease_gradcam/gradcam_disease.py` | Disease Grad-CAM model and heatmap functions. |
+| `explainability/gradcam.py` | Backward-compatible disease Grad-CAM import and CLI entry point. |
 | `explainability/gradcam_plus_plus.py` | Disease Grad-CAM++ function. |
 | `predictions/nutrient_detection/predict_nutrient.py` | Nutrient model loading, preprocessing, probabilities, disclaimer. |
 | `explainability/nutrient_gradcam/gradcam_nutrient.py` | Nutrient target-aware Grad-CAM and visualization utilities. |

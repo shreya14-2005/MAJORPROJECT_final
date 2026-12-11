@@ -1,41 +1,73 @@
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import ExplainabilityResults from "./components/ExplainabilityResults";
+import SeverityAnalysisResults from "./components/SeverityAnalysisResults";
+import {
+  predictImage,
+  type PredictionModule,
+  type PredictionResult,
+} from "./services/predictionApi";
 import "./App.css";
 
-type Module = "disease" | "nutrient";
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const allowedExtensions = /\.(jpe?g|png|webp)$/i;
+const allowedMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 
-type PredictionResult = {
-  predicted_class?: string;
-  confidence?: number;
-  confidence_status?: string;
-  class_probabilities?: Record<string, number>;
-  disclaimer?: string;
-  status?: string;
-  quality?: {
-    warnings?: string[];
-    width?: number;
-    height?: number;
-  };
-};
+function validateImage(file: File): string | null {
+  if (file.size === 0) return "The selected file is empty.";
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return "The image exceeds the 10 MB upload limit.";
+  }
+  if (!allowedExtensions.test(file.name)) {
+    return "Unsupported image format. Please choose a JPG, PNG or WEBP image.";
+  }
+  if (file.type && !allowedMimeTypes.has(file.type)) {
+    return "The selected file is not a supported image format.";
+  }
+  return null;
+}
 
 function App() {
-  const [activeModule, setActiveModule] = useState<Module | null>(null);
+  const [activeModule, setActiveModule] = useState<PredictionModule | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [result, setResult] = useState<PredictionResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const requestController = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(
+    () => () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    },
+    [previewUrl]
+  );
+
+  useEffect(
+    () => () => {
+      requestController.current?.abort();
+    },
+    []
+  );
 
   const goHome = () => {
+    requestController.current?.abort();
+    requestController.current = null;
     setActiveModule(null);
     setSelectedFile(null);
+    setPreviewUrl(null);
     setResult(null);
     setError("");
     setLoading(false);
   };
 
-  const openModule = (module: Module) => {
+  const openModule = (module: PredictionModule) => {
+    requestController.current?.abort();
+    requestController.current = null;
     setActiveModule(module);
     setSelectedFile(null);
+    setPreviewUrl(null);
     setResult(null);
     setError("");
   };
@@ -43,50 +75,74 @@ function App() {
   const handlePrediction = async () => {
     if (!selectedFile || !activeModule || loading) return;
 
+    const controller = new AbortController();
+    requestController.current = controller;
     setLoading(true);
     setError("");
     setResult(null);
 
     try {
-      const formData = new FormData();
-      formData.append("file", selectedFile);
-
-      const endpoint =
-        activeModule === "disease"
-          ? "/api/v1/disease/predict"
-          : "/api/v1/nutrients/predict";
-
-      const response = await fetch(endpoint, {
-        method: "POST",
-        body: formData,
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : "Prediction failed. Please try another image."
+      const prediction = await predictImage(
+        activeModule,
+        selectedFile,
+        controller.signal
+      );
+      if (!controller.signal.aborted) setResult(prediction);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "The prediction request could not be completed."
         );
       }
-
-      setResult(data);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to connect to the prediction server."
-      );
     } finally {
-      setLoading(false);
+      if (requestController.current === controller) {
+        requestController.current = null;
+        setLoading(false);
+      }
     }
   };
 
   const formatConfidence = (value?: number) =>
-    typeof value === "number"
+    typeof value === "number" && Number.isFinite(value)
       ? `${(value * 100).toFixed(2)}%`
       : "Unavailable";
+
+  const rawProbabilities = result?.class_probabilities;
+  const isProbabilityObject =
+    typeof rawProbabilities === "object" &&
+    rawProbabilities !== null &&
+    !Array.isArray(rawProbabilities);
+  const probabilityEntries = Object.entries(
+    isProbabilityObject ? rawProbabilities : {}
+  )
+    .filter(
+      ([, probability]) =>
+        typeof probability === "number" &&
+        Number.isFinite(probability) &&
+        probability >= 0 &&
+        probability <= 1
+    )
+    .sort((a, b) => b[1] - a[1]);
+  const hasIncompleteProbabilities =
+    rawProbabilities !== undefined &&
+    rawProbabilities !== null &&
+    (!isProbabilityObject ||
+      probabilityEntries.length < Object.keys(rawProbabilities).length);
+  const qualityWarnings = Array.isArray(result?.quality?.warnings)
+    ? result.quality.warnings.filter(
+        (warning): warning is string => typeof warning === "string"
+      )
+    : [];
+  const confidenceStatus =
+    typeof result?.confidence_status === "string"
+      ? result.confidence_status
+      : undefined;
+  const outOfDistributionStatus =
+    typeof result?.out_of_distribution_status === "string"
+      ? result.out_of_distribution_status
+      : undefined;
 
   return (
     <div className="app">
@@ -196,11 +252,32 @@ function App() {
               <p>Choose an image from your device.</p>
 
               <input
+                ref={fileInputRef}
                 type="file"
                 accept="image/jpeg,image/png,image/webp"
+                disabled={loading}
                 onChange={(event) => {
-                  setSelectedFile(event.target.files?.[0] ?? null);
+                  const input = event.currentTarget;
+                  const file = input.files?.[0] ?? null;
                   setResult(null);
+                  if (!file) {
+                    setSelectedFile(null);
+                    setPreviewUrl(null);
+                    setError("");
+                    return;
+                  }
+
+                  const validationError = validateImage(file);
+                  if (validationError) {
+                    input.value = "";
+                    setSelectedFile(null);
+                    setPreviewUrl(null);
+                    setError(validationError);
+                    return;
+                  }
+
+                  setSelectedFile(file);
+                  setPreviewUrl(URL.createObjectURL(file));
                   setError("");
                 }}
               />
@@ -212,7 +289,7 @@ function App() {
               )}
 
               <p className="upload-note">
-                Supported formats: JPG, PNG and WEBP.
+                Supported formats: JPG, PNG and WEBP. Maximum file size: 10 MB.
               </p>
 
               <button
@@ -259,56 +336,98 @@ function App() {
                   </p>
                 )}
 
-                {result.class_probabilities && (
-                  <div className="probabilities">
-                    <h3>Class Probabilities</h3>
-                    {Object.entries(result.class_probabilities)
-                      .sort((a, b) => b[1] - a[1])
-                      .map(([name, probability]) => (
-                        <div className="probability-row" key={name}>
-                          <div className="probability-label">
-                            <span>{name.replaceAll("_", " ")}</span>
-                            <strong>
-                              {formatConfidence(probability)}
-                            </strong>
-                          </div>
-                          <div className="probability-track">
-                            <div
-                              className="probability-fill"
-                              style={{
-                                width: `${Math.max(
-                                  0,
-                                  Math.min(100, probability * 100)
-                                )}%`,
-                              }}
-                            />
-                          </div>
+                <div className="probabilities">
+                  <h3>Class Probabilities</h3>
+                  {probabilityEntries.length > 0 ? (
+                    probabilityEntries.map(([name, probability]) => (
+                      <div className="probability-row" key={name}>
+                        <div className="probability-label">
+                          <span>{name.replaceAll("_", " ")}</span>
+                          <strong>{formatConfidence(probability)}</strong>
                         </div>
-                      ))}
+                        <div className="probability-track">
+                          <div
+                            className="probability-fill"
+                            style={{
+                              width: `${Math.max(
+                                0,
+                                Math.min(100, probability * 100)
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="diagnostic-info">
+                      Class probabilities were not included in the response.
+                    </p>
+                  )}
+                  {hasIncompleteProbabilities && (
+                    <p className="diagnostic-info">
+                      Some class probability values were missing or invalid.
+                    </p>
+                  )}
+                </div>
+
+                {qualityWarnings.length > 0 && (
+                  <div className="warning-box">
+                    <strong>Image Quality Warnings</strong>
+                    {qualityWarnings.map((warning, index) => (
+                      <p key={index}>{warning}</p>
+                    ))}
                   </div>
                 )}
 
-                {result.quality?.warnings &&
-                  result.quality.warnings.length > 0 && (
-                    <div className="warning-box">
-                      <strong>Image Quality Warnings</strong>
-                      {result.quality.warnings.map((warning, index) => (
-                        <p key={index}>{warning}</p>
-                      ))}
-                    </div>
+                {(confidenceStatus ||
+                  outOfDistributionStatus ||
+                  result.quality?.width ||
+                  result.quality?.height) && (
+                  <div className="diagnostic-info">
+                    <strong>Prediction diagnostics</strong>
+                    {confidenceStatus && (
+                      <p>
+                        Confidence status:{" "}
+                        {confidenceStatus.replaceAll("_", " ")}
+                      </p>
+                    )}
+                    {outOfDistributionStatus && (
+                      <p>
+                        Out-of-distribution status:{" "}
+                        {outOfDistributionStatus.replaceAll("_", " ")}
+                      </p>
+                    )}
+                    {result.quality?.width && result.quality.height && (
+                      <p>
+                        Uploaded image dimensions: {result.quality.width} ×{" "}
+                        {result.quality.height} px
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {Array.isArray(result.quality?.warnings) &&
+                  qualityWarnings.length === 0 && (
+                    <p className="diagnostic-info">
+                      No image-quality warnings were reported.
+                    </p>
                   )}
 
                 {activeModule === "nutrient" && (
                   <p className="notice">
-                    {result.disclaimer ??
-                      "Predictions reflect visual dataset labels and are not laboratory-confirmed nutrient diagnoses."}
+                    {typeof result.disclaimer === "string" &&
+                    result.disclaimer.length > 0
+                      ? result.disclaimer
+                      : "Predictions reflect visual dataset labels and are not laboratory-confirmed nutrient diagnoses."}
                   </p>
                 )}
 
                 <button
                   className="back-btn"
                   onClick={() => {
+                    if (fileInputRef.current) fileInputRef.current.value = "";
                     setSelectedFile(null);
+                    setPreviewUrl(null);
                     setResult(null);
                     setError("");
                   }}
@@ -316,6 +435,23 @@ function App() {
                   Analyse Another Image
                 </button>
               </section>
+            )}
+
+            {result && (
+              <SeverityAnalysisResults analysis={result.severity_analysis} />
+            )}
+
+            {(loading || result) && (
+              <ExplainabilityResults
+                originalImage={
+                  result ? result.original_image ?? null : previewUrl
+                }
+                explanations={result?.explanations}
+                errors={result?.explanation_errors}
+                predictedClass={result?.predicted_class}
+                confidence={result?.confidence}
+                loading={loading}
+              />
             )}
           </section>
         )}
