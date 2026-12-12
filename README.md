@@ -1,13 +1,14 @@
 ﻿# PlantHealthAI
-### AI-Powered Maize Disease and Nutrient Deficiency Detection
+### AI-Powered Maize Health and Weather Dashboard
 
 PlantHealthAI is a machine-learning-based application designed to assist
 in identifying visible maize leaf diseases and nutrient deficiency symptoms
-using uploaded leaf images.
+using uploaded leaf images, alongside location-based weather forecasts.
 
-The project contains two independent prediction modules:
+The project contains three independent modules:
 1. Maize Disease Detection
 2. Maize Nutrient Deficiency Detection
+3. Weather Forecasting
 
 ---
 
@@ -19,6 +20,8 @@ The project contains two independent prediction modules:
 - Explore model explainability using Grad-CAM.
 - Develop a user-friendly web interface for image submission
   and prediction results.
+- Provide current weather, seven-day forecasts and general weather
+  insights for a farmer-selected location.
 
 ## Main Features
 
@@ -45,6 +48,13 @@ Nutrient classes:
 - Phosphorus
 - Potassium
 
+### 3. Weather Forecasting
+
+- Current conditions and a seven-day forecast from Open-Meteo.
+- Global location search and browser-based GPS selection.
+- Rule-based maize weather advisories; these are educational messages,
+  not disease predictions or diagnoses.
+
 ## Model Evaluation
 
 | Module | Architecture | Test Accuracy |
@@ -59,6 +69,8 @@ They should not be interpreted as guaranteed real-world accuracy.
 
 ### Machine Learning and Backend
 - Python
+- FastAPI
+- Open-Meteo Weather and Geocoding APIs
 - TensorFlow
 - Keras
 - OpenCV
@@ -91,6 +103,8 @@ PlantHealthAI/
 |   `-- README.md
 |
 |-- backend/
+|   |-- api/
+|   |-- services/
 |   |-- datasets/
 |   |-- models/
 |   |-- training/
@@ -123,18 +137,77 @@ Open the local URL displayed by Vite, usually:
 
 http://localhost:5173/
 
-## Backend Status
+## Backend APIs
 
-The machine-learning modules and their inference and explainability
-components have been developed and tested.
+Run the weather API independently from the machine-learning API. It uses the
+existing weather router and service and does not load disease or nutrient
+models.
 
-The FastAPI integration layer is planned but has not yet been
-implemented. The current React frontend provides the user interface
-and image selection; prediction API integration is a subsequent step.
+In a terminal from the project root:
 
-The existing Python virtual environment is located at:
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn weather_app:app --reload --port 8001
+```
 
-`backend/.venv/`
+The weather API documentation is available at:
+
+http://127.0.0.1:8001/docs
+
+The weather API provides:
+
+- `GET /api/v1/weather/current?latitude=...&longitude=...`
+- `GET /api/v1/weather/forecast?latitude=...&longitude=...`
+- `GET /api/v1/weather/geocode?query=...`
+- `GET /api/v1/weather/geocode?latitude=...&longitude=...` for GPS reverse
+  geocoding.
+
+Run the crop recommendation API independently in another terminal:
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn recommendation_app:app --reload --port 8002
+```
+
+Its documentation is available at `http://127.0.0.1:8002/docs`. It reuses the
+same recommendation router as the main API and does not initialize ML models.
+
+To run disease and nutrient prediction separately, open another terminal:
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn api.app:app --reload --port 8000
+```
+
+The main API loads disease and nutrient models during startup. The model
+archives must be available as real files; Git LFS pointer text files are not
+loadable models.
+
+The Vite `/api` proxy and prediction API client continue to target this
+machine-learning backend on port 8000. Weather requests use port 8001 and crop
+recommendation requests use port 8002 by default; set
+`VITE_WEATHER_API_BASE_URL` or `VITE_RECOMMENDATION_API_BASE_URL` to override
+those URLs. Start the frontend in another terminal with `cd frontend` followed
+by `npm run dev`.
+
+Both APIs expose `POST /api/v1/recommendations/generate`. It accepts a latest
+disease or nutrient classification and optional confidence details, growth
+stage, location, Grad-CAM metadata, and current/seven-day weather. Its
+rule-based educational guidance works without weather data or an external AI
+provider.
+
+Weather requests are made on the backend, use bounded network timeouts, and
+cache provider responses briefly. Open-Meteo does not require an API key.
+Current-hour precipitation probability is taken from Open-Meteo's hourly
+forecast for the provider's current local hour. Daily probability comes from
+Open-Meteo's daily forecast response; unavailable provider values remain null.
+GPS place names use OpenStreetMap Nominatim reverse geocoding, with cached
+results and a one-request-per-second limit. Its endpoint and identifying
+User-Agent can be configured with `PLANTHEALTHAI_REVERSE_GEOCODER_URL` and
+`PLANTHEALTHAI_REVERSE_GEOCODER_USER_AGENT`.
 
 ## Dataset Information and Limitations
 
@@ -159,20 +232,16 @@ Detailed development and verification reports are available in:
 
 ## Future Development
 
-- Integrate the React frontend with a FastAPI backend.
-- Provide independent prediction endpoints for both modules.
-- Display prediction confidence and class probabilities.
-- Display Grad-CAM explanations.
-- Improve input validation and error handling.
-- Complete end-to-end application testing.
+- Review weather-based advisory thresholds with local agricultural guidance.
+- Continue end-to-end testing across supported browsers and deployment environments.
 
 ## Project Status
 
 Machine-learning development: Completed
 
-Frontend dashboard: Initial implementation completed
+Frontend dashboard: Disease, nutrient and weather modules integrated
 
-Backend API integration: Planned
+Backend API integration: Implemented
 
 End-to-end web application: In progress
 
