@@ -252,6 +252,8 @@ footer p {
   .navbar nav {
     gap: 15px;
     font-size: 13px;
+    flex-wrap: wrap;
+    justify-content: center;
   }
 
   .hero {

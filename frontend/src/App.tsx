@@ -1,12 +1,15 @@
 
 import { useEffect, useRef, useState } from "react";
 import ExplainabilityResults from "./components/ExplainabilityResults";
+import CropAdvisor from "./components/CropAdvisor";
 import SeverityAnalysisResults from "./components/SeverityAnalysisResults";
+import WeatherDashboard from "./components/WeatherDashboard";
 import {
   predictImage,
   type PredictionModule,
   type PredictionResult,
 } from "./services/predictionApi";
+import type { WeatherLocation } from "./services/weatherApi";
 import "./App.css";
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -29,9 +32,17 @@ function validateImage(file: File): string | null {
 
 function App() {
   const [activeModule, setActiveModule] = useState<PredictionModule | null>(null);
+  const [showWeather, setShowWeather] = useState(false);
+  const [showAdvisor, setShowAdvisor] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [result, setResult] = useState<PredictionResult | null>(null);
+  const [latestAnalysis, setLatestAnalysis] = useState<{
+    module: PredictionModule;
+    result: PredictionResult;
+  } | null>(null);
+  const [weatherLocation, setWeatherLocation] =
+    useState<WeatherLocation | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const requestController = useRef<AbortController | null>(null);
@@ -55,6 +66,8 @@ function App() {
     requestController.current?.abort();
     requestController.current = null;
     setActiveModule(null);
+    setShowWeather(false);
+    setShowAdvisor(false);
     setSelectedFile(null);
     setPreviewUrl(null);
     setResult(null);
@@ -65,11 +78,35 @@ function App() {
   const openModule = (module: PredictionModule) => {
     requestController.current?.abort();
     requestController.current = null;
+    setShowWeather(false);
+    setShowAdvisor(false);
     setActiveModule(module);
     setSelectedFile(null);
     setPreviewUrl(null);
     setResult(null);
+    setLatestAnalysis(null);
     setError("");
+  };
+
+  const openWeather = () => {
+    requestController.current?.abort();
+    requestController.current = null;
+    setActiveModule(null);
+    setShowWeather(true);
+    setShowAdvisor(false);
+    setSelectedFile(null);
+    setPreviewUrl(null);
+    setResult(null);
+    setError("");
+    setLoading(false);
+  };
+
+  const openAdvisor = () => {
+    requestController.current?.abort();
+    requestController.current = null;
+    setShowWeather(false);
+    setShowAdvisor(true);
+    setLoading(false);
   };
 
   const handlePrediction = async () => {
@@ -80,6 +117,7 @@ function App() {
     setLoading(true);
     setError("");
     setResult(null);
+    setLatestAnalysis(null);
 
     try {
       const prediction = await predictImage(
@@ -87,7 +125,10 @@ function App() {
         selectedFile,
         controller.signal
       );
-      if (!controller.signal.aborted) setResult(prediction);
+      if (!controller.signal.aborted) {
+        setResult(prediction);
+        setLatestAnalysis({ module: activeModule, result: prediction });
+      }
     } catch (err) {
       if (!controller.signal.aborted) {
         setError(
@@ -154,12 +195,26 @@ function App() {
         <nav>
           <button onClick={goHome}>Home</button>
           <a href="#modules">Detection Modules</a>
+          <button onClick={openWeather}>Weather Forecast</button>
+          <button onClick={openAdvisor}>AI Crop Advisor</button>
           <a href="#about">About</a>
         </nav>
       </header>
 
       <main>
-        {!activeModule ? (
+        {showWeather ? (
+          <WeatherDashboard
+            onBack={goHome}
+            onLocationSelected={setWeatherLocation}
+          />
+        ) : showAdvisor ? (
+          <CropAdvisor
+            analysis={latestAnalysis}
+            weatherLocation={weatherLocation}
+            onBack={() => setShowAdvisor(false)}
+            onChooseWeatherLocation={openWeather}
+          />
+        ) : !activeModule ? (
           <>
             <section className="hero">
               <span className="eyebrow">AI-POWERED AGRICULTURE</span>
@@ -210,6 +265,32 @@ function App() {
                     onClick={() => openModule("nutrient")}
                   >
                     Open Nutrient Detection →
+                  </button>
+                </article>
+
+                <article className="module-card">
+                  <div className="module-icon">🌦️</div>
+                  <span className="module-tag">MODULE 03</span>
+                  <h3>Weather Forecast</h3>
+                  <p>
+                    Check local conditions, a seven-day forecast and
+                    educational weather insights for maize.
+                  </p>
+                  <button className="primary-btn" onClick={openWeather}>
+                    Open Weather Forecast →
+                  </button>
+                </article>
+
+                <article className="module-card">
+                  <div className="module-icon">🌽</div>
+                  <span className="module-tag">MODULE 04</span>
+                  <h3>AI Crop Advisor</h3>
+                  <p>
+                    Get educational field recommendations based on your latest
+                    disease or nutrient result and selected local weather.
+                  </p>
+                  <button className="primary-btn" onClick={openAdvisor}>
+                    Open AI Crop Advisor →
                   </button>
                 </article>
               </div>
@@ -264,6 +345,7 @@ function App() {
                     setSelectedFile(null);
                     setPreviewUrl(null);
                     setError("");
+                    setLatestAnalysis(null);
                     return;
                   }
 
@@ -273,12 +355,15 @@ function App() {
                     setSelectedFile(null);
                     setPreviewUrl(null);
                     setError(validationError);
+                    setLatestAnalysis(null);
                     return;
                   }
 
                   setSelectedFile(file);
                   setPreviewUrl(URL.createObjectURL(file));
                   setError("");
+                  setLatestAnalysis(null);
+                  setResult(null);
                 }}
               />
 
@@ -421,6 +506,10 @@ function App() {
                       : "Predictions reflect visual dataset labels and are not laboratory-confirmed nutrient diagnoses."}
                   </p>
                 )}
+
+                <button className="primary-btn" onClick={openAdvisor}>
+                  Get AI Crop Advice →
+                </button>
 
                 <button
                   className="back-btn"

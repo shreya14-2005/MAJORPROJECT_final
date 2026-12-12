@@ -162,7 +162,14 @@ def _process_explanation(
     )
 
     try:
-        leaf_mask = segment_leaf(np.asarray(original_rgb))
+        if prediction_type == "nutrient":
+            leaf_mask = segment_leaf(
+                np.asarray(original_rgb),
+                iterations=3,
+                max_dimension=512,
+            )
+        else:
+            leaf_mask = segment_leaf(np.asarray(original_rgb))
     except LeafSegmentationError as error:
         report = {
             "prediction_type": prediction_type,
@@ -306,6 +313,7 @@ def run_nutrient_severity_pipeline(
     class_names=None,
     explanation_context=None,
     prediction_result=None,
+    gradcam_result=None,
 ):
     """Run the same experimental area analysis with nutrient Grad-CAM."""
     threshold = validate_threshold(threshold)
@@ -344,19 +352,33 @@ def run_nutrient_severity_pipeline(
         if prediction.get("status", "success") != "success":
             raise ValueError("Nutrient prediction did not complete successfully.")
 
-    if explanation_context is None:
-        gradcam_model, _ = build_nutrient_gradcam_model(model)
-    else:
-        gradcam_model = explanation_context["gradcam_model"]
-        context_classes = explanation_context.get("class_names")
-        if context_classes is not None and list(context_classes) != list(class_names):
-            raise ValueError("Nutrient Grad-CAM context uses a different class mapping.")
     predicted_index = class_names.index(prediction["predicted_class"])
-    heatmap, cam_probabilities = compute_nutrient_gradcam(
-        gradcam_model,
-        image_pixels,
-        predicted_index,
-    )
+    if gradcam_result is None:
+        if explanation_context is None:
+            gradcam_model, _ = build_nutrient_gradcam_model(model)
+        else:
+            gradcam_model = explanation_context["gradcam_model"]
+            context_classes = explanation_context.get("class_names")
+            if context_classes is not None and list(context_classes) != list(class_names):
+                raise ValueError(
+                    "Nutrient Grad-CAM context uses a different class mapping."
+                )
+        heatmap, cam_probabilities = compute_nutrient_gradcam(
+            gradcam_model,
+            image_pixels,
+            predicted_index,
+        )
+    else:
+        if explanation_context is not None:
+            context_classes = explanation_context.get("class_names")
+            if context_classes is not None and list(context_classes) != list(class_names):
+                raise ValueError(
+                    "Nutrient Grad-CAM context uses a different class mapping."
+                )
+        heatmap, cam_probabilities = gradcam_result
+        heatmap = np.asarray(heatmap, dtype=np.float32)
+        cam_probabilities = np.asarray(cam_probabilities, dtype=np.float32)
+
     expected_probabilities = np.asarray(
         [prediction["class_probabilities"][name] for name in class_names],
         dtype=np.float32,

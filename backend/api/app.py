@@ -36,6 +36,9 @@ from severity_estimation.severity_pipeline import (
     run_nutrient_severity_pipeline,
     run_severity_pipeline,
 )
+from api.weather_routes import router as weather_router
+from api.recommendation_routes import router as recommendation_router
+from services.weather_service import WeatherService
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("planthealthai")
@@ -134,6 +137,7 @@ def add_nutrient_explanations(result, image_path, context):
     """Attach independent, best-effort nutrient explanations without failing prediction."""
     explanations = {}
     errors = {}
+    gradcam_result = None
     try:
         with Image.open(image_path) as source:
             original_rgb = source.convert("RGB")
@@ -144,7 +148,7 @@ def add_nutrient_explanations(result, image_path, context):
         result["original_image"] = None
         result["explanations"] = explanations
         result["explanation_errors"] = {"original": str(error)}
-        return result
+        return result, gradcam_result
 
     if context is None:
         errors["gradcam"] = "Nutrient explanation model is unavailable."
@@ -159,6 +163,7 @@ def add_nutrient_explanations(result, image_path, context):
             )
             if int(np.argmax(probabilities)) != class_index:
                 raise ValueError("Grad-CAM targeted a different class than the prediction.")
+            gradcam_result = (heatmap, probabilities)
             explanations["gradcam"] = build_explanation_images(original_rgb, heatmap)
         except Exception as error:
             logger.exception("Nutrient Grad-CAM generation failed.")
@@ -183,7 +188,7 @@ def add_nutrient_explanations(result, image_path, context):
 
     result["explanations"] = explanations
     result["explanation_errors"] = errors
-    return result
+    return result, gradcam_result
 
 
 def failed_severity_analysis(explanation):
@@ -215,8 +220,20 @@ def _severity_artifact_data_url(artifact_path):
         return image_data_url(image)
 
 
-def add_severity_analysis(result, image_path, module):
+def add_severity_analysis(
+    result,
+    image_path,
+    module,
+    nutrient_gradcam_result=None,
+):
     """Attach severity artifacts as data URLs while keeping prediction failures isolated."""
+    if module == "nutrient" and nutrient_gradcam_result is None:
+        result["severity_analysis"] = failed_severity_analysis(
+            "Nutrient Grad-CAM was unavailable, so severity analysis could not "
+            "be calculated. The classification result is still available."
+        )
+        return result
+
     try:
         if module == "disease":
             report = run_severity_pipeline(
@@ -246,6 +263,7 @@ def add_severity_analysis(result, image_path, module):
                     None,
                 ),
                 prediction_result=result,
+                gradcam_result=nutrient_gradcam_result,
             )
         else:
             raise ValueError("Unsupported severity-analysis module.")
@@ -401,26 +419,33 @@ async def lifespan(app: FastAPI):
     app.state.models_ready = True
     logger.info("Both prediction models are ready.")
 
-    yield
-
-    app.state.models_ready = False
+    app.state.weather_service = WeatherService()
+    try:
+        yield
+    finally:
+        app.state.models_ready = False
 
 
 app = FastAPI(
     title="PlantHealthAI API",
     description=(
-        "Maize disease classification and visual nutrient "
-        "deficiency prediction."
+        "Maize disease classification, visual nutrient deficiency prediction, "
+        "and weather forecasts."
     ),
     version="1.0.0",
     lifespan=lifespan,
 )
+
+app.include_router(weather_router)
+app.include_router(recommendation_router)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -494,12 +519,17 @@ def nutrient_prediction(file: UploadFile = File(...)):
         try:
             with nutrient_lock:
                 result = predict_nutrient_deficiency(image_path)
-                result = add_nutrient_explanations(
+                result, gradcam_result = add_nutrient_explanations(
                     result,
                     image_path,
                     getattr(app.state, "nutrient_explanation_context", None),
                 )
-                result = add_severity_analysis(result, image_path, "nutrient")
+                result = add_severity_analysis(
+                    result,
+                    image_path,
+                    "nutrient",
+                    gradcam_result,
+                )
 
             return result
 
